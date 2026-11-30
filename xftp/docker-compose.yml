@@ -24,7 +24,7 @@ services:
       retries: 60
 
   xftp-server:
-    image: simplexchat/xftp-server:v7.0.1
+    image: simplexchat/xftp-server:v7.1.0
     depends_on:
       caddy:
         condition: service_healthy
