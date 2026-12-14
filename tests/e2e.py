@@ -9,6 +9,11 @@ SIMPLEX_ADDRESS lines printed by the `addresses` service and, in parallel:
     smp/xftp address (and, for SMP, every published port);
   * opens every `info` address in headless Chromium and checks the page.
 
+With --identity env the server identity (CA certificate, server key and
+certificate) is generated beforehand and passed in .env as <SERVER>_CA_CERT,
+<SERVER>_SERVER_CERT, <SERVER>_SERVER_KEY; the addresses must carry its
+fingerprint.
+
 Requirements on the host: docker compose, simplex-chat CLI, Python Playwright
 with Chromium, `<SERVER>_ADDR` resolving to 127.0.0.1 (see --addr), and for the
 Yggdrasil variant: yggdrasil binary, root (or passwordless sudo) and IPv6.
@@ -16,11 +21,13 @@ Yggdrasil variant: yggdrasil binary, root (or passwordless sudo) and IPv6.
 Usage:
   tests/e2e.py --server smp --variant clearnet
   tests/e2e.py --server xftp --variant yggdrasil --artifacts out/
+  tests/e2e.py --server smp --variant clearnet --identity env
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import concurrent.futures
 import json
 import os
@@ -78,13 +85,15 @@ class Result:
 
 
 class Deployment:
-    def __init__(self, server: str, variant: str, addr: str, workdir: Path, artifacts: Path):
+    def __init__(self, server: str, variant: str, identity: str, addr: str, workdir: Path, artifacts: Path):
         self.server = server
         self.variant = variant
+        self.identity = identity
+        self.fingerprint: str | None = None  # expected in the addresses with --identity env
         self.addr = addr
         self.workdir = workdir
         self.artifacts = artifacts
-        self.project = f"e2e-{server}-{variant}"
+        self.project = f"e2e-{server}-{variant}-{identity}"
         self.compose_file = COMPOSE_FILES[variant]
         self.env = dict(os.environ)
         self.ygg_client: subprocess.Popen | None = None
@@ -109,6 +118,8 @@ class Deployment:
         if self.variant == "yggdrasil":
             overrides["YGG_PRIV_KEY"] = ygg_genconf()["PrivateKey"]
             overrides["YGG_PEERS"] = f"tcp://host.docker.internal:{YGG_LISTEN_PORT}"
+        if self.identity == "env":
+            overrides.update(self.generate_identity())
         lines = [
             line for line in (src / ".env").read_text().splitlines()
             if line.split("=", 1)[0].strip() not in overrides
@@ -125,6 +136,29 @@ class Deployment:
         finally:
             run(["docker", "rm", cid], stdout=subprocess.DEVNULL)
         self.env["PEBBLE_ROOT_CA"] = str(ca)
+
+    def generate_identity(self) -> dict[str, str]:
+        """`<server> init` in a throwaway container of the deployment's server image.
+
+        Returns the .env lines: the CA certificate as a multi-line PEM in single
+        quotes, the server key and certificate base64-encoded (both formats are
+        accepted). The fingerprint is the one the server itself wrote.
+        """
+        compose = (self.workdir / self.compose_file).read_text()
+        image = re.search(rf"^\s*image:\s*(\S*/{self.server}-server:\S+)", compose, re.M)[1]
+        cfg = "/etc/opt/simplex" if self.server == "smp" else "/etc/opt/simplex-xftp"
+        init = "smp-server init --yes" if self.server == "smp" else "xftp-server init --ip 127.0.0.1 --quota 1gb --path /tmp"
+        script = f"{init} > /dev/null && cd {cfg} && for f in fingerprint ca.crt server.crt server.key; do base64 -w0 $f; echo; done"
+        out = run(["docker", "run", "--rm", "--entrypoint", "sh", image, "-c", script], capture_output=True).stdout
+        fp, ca_crt, server_crt, server_key = (base64.b64decode(line).decode() for line in out.split())
+        self.fingerprint = fp.strip()
+        log(f"Server identity in .env, fingerprint {self.fingerprint}")
+        p = self.server.upper()
+        return {
+            f"{p}_CA_CERT": "'" + ca_crt.strip() + "'",
+            f"{p}_SERVER_CERT": base64.b64encode(server_crt.encode()).decode(),
+            f"{p}_SERVER_KEY": base64.b64encode(server_key.encode()).decode(),
+        }
 
     def start_ygg_client(self) -> None:
         conf = ygg_genconf()
@@ -175,6 +209,10 @@ class Deployment:
         got = {(a.network, a.kind) for a in addresses}
         if got != expected or len(addresses) != len(expected):
             raise RuntimeError(f"expected addresses {sorted(expected)}, got {sorted(got)}")
+        if self.fingerprint:
+            for a in addresses:
+                if a.kind == self.server and SERVER_URI_RE.match(a.value)["fp"] != self.fingerprint:
+                    raise RuntimeError(f"{a.value} does not have the fingerprint from .env ({self.fingerprint})")
         return addresses
 
     def dump_logs(self) -> None:
@@ -269,6 +307,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--server", choices=["smp", "xftp"], required=True)
     ap.add_argument("--variant", choices=sorted(COMPOSE_FILES), required=True)
+    ap.add_argument("--identity", choices=["generated", "env"], default="generated",
+                    help="server identity: generated by the server on first start, or passed in .env")
     ap.add_argument("--addr", help="server domain, must resolve to 127.0.0.1 (default: <server>.test)")
     ap.add_argument("--cli", default=os.environ.get("SIMPLEX_CHAT_CLI", "simplex-chat"), help="simplex-chat CLI binary")
     ap.add_argument("--workdir", type=Path, help="deployment directory (default: temporary)")
@@ -278,7 +318,7 @@ def main() -> int:
     args = ap.parse_args()
 
     addr = args.addr or f"{args.server}.test"
-    workdir = args.workdir or Path(tempfile.mkdtemp(prefix=f"e2e-{args.server}-{args.variant}-"))
+    workdir = args.workdir or Path(tempfile.mkdtemp(prefix=f"e2e-{args.server}-{args.variant}-{args.identity}-"))
     artifacts = args.artifacts or workdir / "artifacts"
     artifacts.mkdir(parents=True, exist_ok=True)
 
@@ -293,7 +333,7 @@ def main() -> int:
         log(f"simplex-chat CLI not found: {args.cli}")
         return 2
 
-    dep = Deployment(args.server, args.variant, addr, workdir, artifacts)
+    dep = Deployment(args.server, args.variant, args.identity, addr, workdir, artifacts)
     results: list[Result] = []
     try:
         dep.prepare()

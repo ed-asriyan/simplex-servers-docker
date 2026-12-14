@@ -77,7 +77,34 @@ services:
       - /bin/sh
       - -c
       - |
-        if [ ! -f /etc/opt/simplex-xftp/fingerprint ]; then
+        mkdir -p /etc/opt/simplex-xftp /var/opt/simplex-xftp
+        cd /etc/opt/simplex-xftp
+
+        # Server identity (CA certificate + online TLS credentials) from .env,
+        # PEM as is or base64-encoded. Without it, it is generated once by `init`.
+        pem() { case "$$1" in *-----BEGIN*) printf '%s\n' "$$1" ;; *) printf '%s' "$$1" | base64 -d ;; esac; }
+        same_key() { [ "$$(openssl pkey -in "$$1" -pubout 2>/dev/null)" = "$$(openssl x509 -in "$$2" -noout -pubkey 2>/dev/null)" ]; }
+
+        if [ -n "$$XFTP_CA_CERT$$XFTP_SERVER_CERT$$XFTP_SERVER_KEY" ]; then
+            if [ -z "$$XFTP_CA_CERT" ] || [ -z "$$XFTP_SERVER_CERT" ] || [ -z "$$XFTP_SERVER_KEY" ]; then
+                echo "XFTP_CA_CERT, XFTP_SERVER_CERT and XFTP_SERVER_KEY must be set together" >&2
+                exit 1
+            fi
+            echo "Using server identity from environment variables..."
+            pem "$$XFTP_CA_CERT" > ca.crt || exit 1
+            pem "$$XFTP_SERVER_CERT" > server.crt || exit 1
+            (umask 077 && pem "$$XFTP_SERVER_KEY" > server.key) || exit 1
+            if [ -n "$$XFTP_CA_KEY" ]; then
+                (umask 077 && pem "$$XFTP_CA_KEY" > ca.key) || exit 1
+                same_key ca.key ca.crt || { echo "XFTP_CA_KEY does not match XFTP_CA_CERT" >&2; exit 1; }
+            elif [ -f ca.key ] && ! same_key ca.key ca.crt; then
+                echo "WARNING: $$PWD/ca.key does not match XFTP_CA_CERT (left from another identity?)" >&2
+            fi
+            openssl verify -CAfile ca.crt server.crt > /dev/null || { echo "XFTP_SERVER_CERT is not signed by XFTP_CA_CERT" >&2; exit 1; }
+            same_key server.key server.crt || { echo "XFTP_SERVER_KEY does not match XFTP_SERVER_CERT" >&2; exit 1; }
+            # Same as `xftp-server init`: base64url(SHA-256(DER of the CA certificate))
+            openssl x509 -in ca.crt -outform DER | openssl dgst -sha256 -binary | base64 | tr '+/' '-_' > fingerprint
+        elif [ ! -f fingerprint ]; then
             echo "Initializing keys and fingerprint..."
             # will be rewritten with actual IP and quota
             xftp-server init --ip 127.0.0.1 --quota 1gb --path /files

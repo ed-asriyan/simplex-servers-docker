@@ -45,8 +45,33 @@ services:
       - -c
       - |
         mkdir -p /etc/opt/simplex /var/opt/simplex
+        cd /etc/opt/simplex
 
-        if [ ! -f /etc/opt/simplex/fingerprint ]; then
+        # Server identity (CA certificate + online TLS credentials) from .env,
+        # PEM as is or base64-encoded. Without it, it is generated once by `init`.
+        pem() { case "$$1" in *-----BEGIN*) printf '%s\n' "$$1" ;; *) printf '%s' "$$1" | base64 -d ;; esac; }
+        same_key() { [ "$$(openssl pkey -in "$$1" -pubout 2>/dev/null)" = "$$(openssl x509 -in "$$2" -noout -pubkey 2>/dev/null)" ]; }
+
+        if [ -n "$$SMP_CA_CERT$$SMP_SERVER_CERT$$SMP_SERVER_KEY" ]; then
+            if [ -z "$$SMP_CA_CERT" ] || [ -z "$$SMP_SERVER_CERT" ] || [ -z "$$SMP_SERVER_KEY" ]; then
+                echo "SMP_CA_CERT, SMP_SERVER_CERT and SMP_SERVER_KEY must be set together" >&2
+                exit 1
+            fi
+            echo "Using server identity from environment variables..."
+            pem "$$SMP_CA_CERT" > ca.crt || exit 1
+            pem "$$SMP_SERVER_CERT" > server.crt || exit 1
+            (umask 077 && pem "$$SMP_SERVER_KEY" > server.key) || exit 1
+            if [ -n "$$SMP_CA_KEY" ]; then
+                (umask 077 && pem "$$SMP_CA_KEY" > ca.key) || exit 1
+                same_key ca.key ca.crt || { echo "SMP_CA_KEY does not match SMP_CA_CERT" >&2; exit 1; }
+            elif [ -f ca.key ] && ! same_key ca.key ca.crt; then
+                echo "WARNING: $$PWD/ca.key does not match SMP_CA_CERT (left from another identity?)" >&2
+            fi
+            openssl verify -CAfile ca.crt server.crt > /dev/null || { echo "SMP_SERVER_CERT is not signed by SMP_CA_CERT" >&2; exit 1; }
+            same_key server.key server.crt || { echo "SMP_SERVER_KEY does not match SMP_SERVER_CERT" >&2; exit 1; }
+            # Same as `smp-server init`: base64url(SHA-256(DER of the CA certificate))
+            openssl x509 -in ca.crt -outform DER | openssl dgst -sha256 -binary | base64 | tr '+/' '-_' > fingerprint
+        elif [ ! -f fingerprint ]; then
             echo "Initializing keys and fingerprint..."
             smp-server init --yes
         fi

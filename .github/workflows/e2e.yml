@@ -20,7 +20,7 @@ env:
 
 jobs:
   e2e:
-    name: ${{ matrix.server }} / ${{ matrix.variant }}
+    name: ${{ matrix.server }} / ${{ matrix.variant }} / ${{ matrix.identity }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
@@ -28,6 +28,15 @@ jobs:
       matrix:
         server: [smp, xftp]
         variant: [clearnet, yggdrasil]
+        # generated: on the first start; env: passed in .env (<SERVER>_CA_CERT, ...)
+        identity: [generated]
+        include:
+          - server: smp
+            variant: clearnet
+            identity: env
+          - server: xftp
+            variant: clearnet
+            identity: env
     steps:
       - uses: actions/checkout@v7
 
@@ -67,6 +76,7 @@ jobs:
           python tests/e2e.py \
             --server "${{ matrix.server }}" \
             --variant "${{ matrix.variant }}" \
+            --identity "${{ matrix.identity }}" \
             --workdir "${RUNNER_TEMP}/deployment" \
             --artifacts "${RUNNER_TEMP}/artifacts"
 
@@ -74,6 +84,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: e2e-${{ matrix.server }}-${{ matrix.variant }}
+          name: e2e-${{ matrix.server }}-${{ matrix.variant }}-${{ matrix.identity }}
           path: ${{ runner.temp }}/artifacts
           if-no-files-found: ignore

@@ -123,8 +123,47 @@ The Caddy configuration is generated from `.env` on every `docker compose up`, s
 
 > **Upgrading:** earlier versions generated `caddy_conf/Caddyfile` once and kept it. That directory is no longer used and can be deleted; manual edits to it are not carried over.
 
+## 🔑 Server Identity in `.env`
+On the first start the server generates its identity in `./smp_configs` (`./xftp_configs`): a CA certificate, whose SHA-256 is the `<fingerprint>` in the server address, and the TLS key and certificate the server presents, signed by that CA. Clients pin the fingerprint, so losing these files changes the server address.
+
+Instead, the identity can be passed in `.env` (`SMP_*` for SMP, `XFTP_*` for XFTP):
+
+| Variable | File | |
+|---|---|---|
+| `SMP_CA_CERT` | `ca.crt` | required; the fingerprint is derived from it |
+| `SMP_SERVER_CERT` | `server.crt` | required, must be signed by `SMP_CA_CERT` |
+| `SMP_SERVER_KEY` | `server.key` | required, must match `SMP_SERVER_CERT` |
+| `SMP_CA_KEY` | `ca.key` | optional, only needed to issue a new server certificate (`smp-server cert`); better kept offline |
+
+If the three required variables are set, they are written to the config directory on every start (overwriting what is there), checked, and the `fingerprint` file is computed from the CA certificate. If none are set, it works as before: generated once and kept. Setting only some of them is an error.
+
+Values are PEM, either in single quotes spanning several lines or base64-encoded on one line:
+```
+SMP_CA_CERT='-----BEGIN CERTIFICATE-----
+MIIBkzCCARO...
+-----END CERTIFICATE-----'
+SMP_SERVER_KEY=LS0tLS1CRUdJTiBQUklWQVRFIEtFWS0tLS0tCk1...
+```
+
+Move an existing server's identity to `.env` (run in the deployment folder; it keeps the server address):
+```bash
+for v in CA_CERT:ca.crt SERVER_CERT:server.crt SERVER_KEY:server.key; do
+  echo "SMP_${v%%:*}=$(base64 -w0 "smp_configs/${v#*:}")"
+done >> .env
+```
+For XFTP use `XFTP_` and `xftp_configs`. To generate a new identity without starting a server:
+```bash
+docker run --rm --entrypoint sh simplexchat/smp-server:v7.1.0 -c '
+  smp-server init --yes > /dev/null && cd /etc/opt/simplex &&
+  for v in CA_CERT:ca.crt SERVER_CERT:server.crt SERVER_KEY:server.key CA_KEY:ca.key; do
+    echo "SMP_${v%%:*}=$(base64 -w0 "${v#*:}")"
+  done'
+```
+
+Other state is not identity and stays where it is: queues/messages/stats in `./smp_state` (files in `./xftp_files`) and the Let's Encrypt certificates of the information page, which Caddy re-issues on its own. The Yggdrasil address is already taken from `YGG_PRIV_KEY`.
+
 ## 💾 State Persistence
-Databases, logs, server keys, and uploaded files (for XFTP) are safely persisted in local directories (`./smp_state`, `./xftp_state`, etc.) relative to the `docker-compose.yml` files.
+Databases, logs, server keys, and uploaded files (for XFTP) are safely persisted in local directories (`./smp_state`, `./xftp_state`, etc.) relative to the `docker-compose.yml` files. Server keys can also be kept in `.env` instead, see [Server Identity in `.env`](#-server-identity-in-env).
 
 ## 🚚 Migrating Data to Another Server
 To migrate your server to a new host, you simply need to copy your deployment folder containing the `.env` file and the state directories (`smp_state`/`xftp_state` and Caddy data) to the new server.
@@ -144,8 +183,8 @@ To migrate your server to a new host, you simply need to copy your deployment fo
    ```
 
 ## 🧪 Tests
-`.github/workflows/e2e.yml` runs `tests/e2e.py` on pull requests and pushes to `master` for each compose file (`smp`/`xftp` × `clearnet`/`yggdrasil`). The test:
-1. brings the deployment up with [Pebble](https://github.com/letsencrypt/pebble) as the ACME CA (`tests/compose.ci.yml`) and, for the Yggdrasil variant, a local Yggdrasil node peered with the server's node;
+`.github/workflows/e2e.yml` runs `tests/e2e.py` on pull requests and pushes to `master` for each compose file (`smp`/`xftp` × `clearnet`/`yggdrasil`), plus the clearnet ones with the identity in `.env`. The test:
+1. brings the deployment up (with `--identity env`, passing a pre-generated server identity in `.env`) with [Pebble](https://github.com/letsencrypt/pebble) as the ACME CA (`tests/compose.ci.yml`) and, for the Yggdrasil variant, a local Yggdrasil node peered with the server's node;
 2. reads the `SIMPLEX_ADDRESS` lines;
 3. runs `/_server test 1 <address>` in the [SimpleX Chat CLI](https://github.com/simplex-chat/simplex-chat/blob/stable/docs/CLI.md) for every server address and published port, and opens every `info` page in headless Chromium.
 
