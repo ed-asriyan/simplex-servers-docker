@@ -9,6 +9,10 @@ SIMPLEX_ADDRESS lines printed by the `addresses` service and, in parallel:
     smp/xftp address (and, for SMP, every published port);
   * opens every `info` address in headless Chromium and checks the page.
 
+For SMP it then changes .env, applies it with `docker compose up -d` and checks
+access to the /admin page of every `info` address: with a password only, and
+with a password and a page token (see ADMIN_STAGES).
+
 Requirements on the host: docker compose, simplex-chat CLI, Python Playwright
 with Chromium, `<SERVER>_ADDR` resolving to 127.0.0.1 (see --addr), and for the
 Yggdrasil variant: yggdrasil binary, root (or passwordless sudo) and IPv6.
@@ -46,6 +50,17 @@ YGG_LISTEN_PORT = 12345
 # Port a client uses when the address has none.
 DEFAULT_PORTS = {"smp": "5223", "xftp": "443"}
 ADDRESS_RE = re.compile(r"^SIMPLEX_ADDRESS (\S+) (\S+) (\S+)$")
+ADMIN_PASSWORD = "e2e-admin-password"
+ADMIN_TOKEN = "e2e-admin-page-token"
+# .env settings of the SMP /admin page -> queries to open it with and whether it must open (or be a 404).
+ADMIN_STAGES = [
+    ("password", {"SMP_CFG__WEB__admin_password": ADMIN_PASSWORD}, [("", True)]),
+    (
+        "password-and-token",
+        {"SMP_CFG__WEB__admin_password": ADMIN_PASSWORD, "SMP_CFG__WEB__admin_page_token": ADMIN_TOKEN},
+        [("", False), ("?token=wrong-admin-page-token", False), (f"?token={ADMIN_TOKEN}", True)],
+    ),
+]
 SERVER_URI_RE = re.compile(r"^(?P<proto>smp|xftp)://(?P<fp>[^@]+)@(?P<host>\[[^\]]+\]|[^:]+)(?::(?P<port>\d+))?$")
 
 
@@ -109,12 +124,8 @@ class Deployment:
         if self.variant == "yggdrasil":
             overrides["YGG_PRIV_KEY"] = ygg_genconf()["PrivateKey"]
             overrides["YGG_PEERS"] = f"tcp://host.docker.internal:{YGG_LISTEN_PORT}"
-        lines = [
-            line for line in (src / ".env").read_text().splitlines()
-            if line.split("=", 1)[0].strip() not in overrides
-        ]
-        lines += [f"{k}={v}" for k, v in overrides.items()]
-        (self.workdir / ".env").write_text("\n".join(lines) + "\n")
+        shutil.copy(src / ".env", self.workdir / ".env")
+        self.set_env(overrides)
 
         # Caddy must trust Pebble's HTTPS endpoint: take Pebble's root from its image.
         ca = self.workdir / "pebble.minica.pem"
@@ -125,6 +136,12 @@ class Deployment:
         finally:
             run(["docker", "rm", cid], stdout=subprocess.DEVNULL)
         self.env["PEBBLE_ROOT_CA"] = str(ca)
+
+    def set_env(self, overrides: dict[str, str]) -> None:
+        path = self.workdir / ".env"
+        lines = [line for line in path.read_text().splitlines() if line.split("=", 1)[0].strip() not in overrides]
+        lines += [f"{k}={v}" for k, v in overrides.items()]
+        path.write_text("\n".join(lines) + "\n")
 
     def start_ygg_client(self) -> None:
         conf = ygg_genconf()
@@ -177,11 +194,12 @@ class Deployment:
             raise RuntimeError(f"expected addresses {sorted(expected)}, got {sorted(got)}")
         return addresses
 
-    def dump_logs(self) -> None:
+    def dump_logs(self, stage: str = "") -> None:
+        suffix = f"-{stage}" if stage else ""
         out = self.compose("logs", "--no-color", "--timestamps", check=False, capture_output=True)
-        (self.artifacts / "compose.log").write_text(out.stdout + out.stderr)
+        (self.artifacts / f"compose{suffix}.log").write_text(out.stdout + out.stderr)
         ps = self.compose("ps", "-a", check=False, capture_output=True)
-        (self.artifacts / "compose-ps.txt").write_text(ps.stdout + ps.stderr)
+        (self.artifacts / f"compose-ps{suffix}.txt").write_text(ps.stdout + ps.stderr)
 
     def down(self) -> None:
         self.compose("down", "-v", "--remove-orphans", check=False, capture_output=True)
@@ -265,6 +283,43 @@ def check_info_page(url: str, marker: str, shots: Path, deadline: float) -> Resu
             browser.close()
 
 
+def check_admin_page(url: str, stage: str, opens: bool, shots: Path, deadline: float) -> Result:
+    """Open the SMP /admin page in headless Chromium: it must accept the password, or be a 404 if not `opens`."""
+    from playwright.sync_api import sync_playwright
+
+    name = f"admin page {url} ({stage}, must {'open' if opens else 'be 404'})"
+    shot = shots / (re.sub(r"[^A-Za-z0-9]+", "_", f"{stage}_{url}").strip("_") + ".png")
+    last = ""
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(args=["--no-proxy-server"])
+        try:
+            while True:
+                # A new page has its own session storage, so every attempt starts logged out.
+                page = browser.new_page(ignore_https_errors=True)
+                try:
+                    resp = page.goto(url, wait_until="load", timeout=30_000)
+                    status = resp.status if resp else None
+                    if status == 200 and opens:
+                        page.locator("#admin input[type=password]").fill(ADMIN_PASSWORD, timeout=10_000)
+                        page.get_by_role("button", name="Log in").click()
+                        page.get_by_role("button", name="Log out").wait_for(timeout=10_000)
+                        page.screenshot(path=str(shot), full_page=True)
+                        return Result(name, True, f"HTTP {status}, logged in")
+                    page.screenshot(path=str(shot), full_page=True)
+                    if status == 404 and not opens:
+                        return Result(name, True, f"HTTP {status}")
+                    last = f"HTTP {status}"
+                except Exception as e:  # noqa: BLE001 - report any navigation error
+                    last = str(e).splitlines()[0]
+                finally:
+                    page.close()
+                if time.monotonic() > deadline:
+                    return Result(name, False, last)
+                time.sleep(5)
+        finally:
+            browser.close()
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--server", choices=["smp", "xftp"], required=True)
@@ -317,6 +372,22 @@ def main() -> int:
                 elif a.kind == "info":
                     futures.append(pool.submit(check_info_page, a.value, marker, artifacts, deadline))
             results = [f.result() for f in futures]
+
+        if args.server == "smp":
+            stage = "default"
+            for next_stage, settings, checks in ADMIN_STAGES:
+                dep.dump_logs(stage)  # changed .env recreates the containers, with their logs
+                stage = next_stage
+                dep.set_env(settings)
+                dep.up()
+                deadline = time.monotonic() + args.timeout
+                with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+                    futures = [
+                        pool.submit(check_admin_page, f"{a.value}admin{query}", stage, opens, artifacts, deadline)
+                        for a in addresses if a.kind == "info"
+                        for query, opens in checks
+                    ]
+                    results += [f.result() for f in futures]
     except Exception as e:  # noqa: BLE001 - any setup failure fails the run
         results.append(Result("setup", False, f"{type(e).__name__}: {e}"))
     finally:
