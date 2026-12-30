@@ -18,8 +18,10 @@ the preset SMP servers (tests/compose.ci.relay.yml), and the checks are:
 
   * `/_relay test 1 <address>` in the SimpleX Chat CLI;
   * a channel created via the relay delivers a message to a subscriber;
-  * after RELAY_NAME is changed in .env, the relay has the new name, the same
-    address, and still delivers messages in the same channel.
+  * after RELAY_NAME and RELAY_SMP_SERVERS are changed in .env, the relay has the
+    new name, the same address, still delivers messages in the same channel, and
+    creates queues for a new channel on the new SMP server;
+  * after RELAY_SMP_SERVERS is removed, the relay keeps the same servers.
 
 Requirements on the host: docker compose, simplex-chat CLI, Python Playwright
 with Chromium (except for the relay), the server domain resolving to 127.0.0.1
@@ -72,6 +74,9 @@ ADMIN_STAGES = [
     ),
 ]
 RELAY_NAMES = ["E2E Relay", "Renamed E2E Relay"]
+# The second SMP server of the relay test, see compose.ci.relay.yml.
+SMP2_HOST = "smp2.test"
+SMP2_PORT = 5224
 SERVER_URI_RE = re.compile(r"^(?P<proto>smp|xftp)://(?P<fp>[^@]+)@(?P<host>\[[^\]]+\]|[^:]+)(?::(?P<port>\d+))?$")
 
 
@@ -133,7 +138,7 @@ class Deployment:
             shutil.copy(src / ".env", self.workdir / ".env")
             self.env["E2E_SMP_ADDR"] = self.addr
             self.set_env({"RELAY_NAME": RELAY_NAMES[0]})
-            self.set_env({"RELAY_SMP_SERVERS": self.start_smp_server()})
+            self.set_env({"RELAY_SMP_SERVERS": self.start_smp_server("smp-server", self.addr)})
             return
 
         overrides = {
@@ -156,15 +161,15 @@ class Deployment:
             run(["docker", "rm", cid], stdout=subprocess.DEVNULL)
         self.env["PEBBLE_ROOT_CA"] = str(ca)
 
-    def start_smp_server(self, timeout: int = 60) -> str:
-        """Start the local SMP server of the relay test and return its address."""
-        self.compose("up", "-d", "--quiet-pull", "smp-server")
+    def start_smp_server(self, service: str, host: str, timeout: int = 60) -> str:
+        """Start a local SMP server of the relay test and return its address."""
+        self.compose("up", "-d", "--quiet-pull", service)
         deadline = time.monotonic() + timeout
         while True:
-            p = self.compose("exec", "-T", "smp-server", "cat", "/etc/opt/simplex/fingerprint",
+            p = self.compose("exec", "-T", service, "cat", "/etc/opt/simplex/fingerprint",
                              check=False, capture_output=True)
             if p.returncode == 0 and p.stdout.strip():
-                return f"smp://{p.stdout.strip()}@{self.addr}"
+                return f"smp://{p.stdout.strip()}@{host}"
             if time.monotonic() > deadline:
                 raise RuntimeError(f"SMP server did not start: {p.stderr.strip()}")
             time.sleep(1)
@@ -231,7 +236,7 @@ class Deployment:
         return addresses
 
     def dump_logs(self, stage: str = "") -> None:
-        suffix = f"-{stage}" if stage else ""
+        suffix = f"-{stage}".replace(" ", "-") if stage else ""
         out = self.compose("logs", "--no-color", "--timestamps", check=False, capture_output=True)
         (self.artifacts / f"compose{suffix}.log").write_text(out.stdout + out.stderr)
         ps = self.compose("ps", "-a", check=False, capture_output=True)
@@ -317,12 +322,11 @@ class ChatClient:
 
 
 class RelayCheck:
-    """An owner with a channel that uses the relay, and a subscriber of this channel."""
-
-    CHANNEL = "#e2e"
+    """An owner with channels that use the relay, and a subscriber of these channels."""
 
     def __init__(self, cli: str, address: str, smp: str, dbdir: Path, deadline: float):
         self.address = address
+        self.channels = 0
         self.owner = ChatClient(cli, "owner", smp, dbdir, deadline)
         self.subscriber = ChatClient(cli, "subscriber", smp, dbdir, deadline)
 
@@ -341,22 +345,24 @@ class RelayCheck:
         )[0]
 
     def create_channel(self) -> str:
+        self.channels += 1
+        channel = f"#e2e{self.channels}"
         self.owner.run_until(f"/relays name=e2e {self.address}", r"^ok$")
         # The CLI does not print relay IDs.
         with sqlite3.connect(f"{self.owner.db}_chat.db") as db:
             relay_id = db.execute("SELECT chat_relay_id FROM chat_relays WHERE address LIKE ?",
                                   (f"%{self.address.split('#')[1].split('?')[0]}%",)).fetchone()[0]
-        self.owner.run_until(f"/public group relays={relay_id} {self.CHANNEL}", r"^group #e2e is created", wait=2)
-        self.owner.run_until("/_get relays #1", r"relay id \d+: (accepted|active)", wait=2)
-        link = self.owner.run_until(f"/show link {self.CHANNEL}", r"^https://\S+$")[0]
-        self.subscriber.run_until(f"/c {link}", r"^#e2e: connection started", wait=2)
-        self.subscriber.run_until(f"/tail {self.CHANNEL} 10", r"connected$", wait=2)
+        self.owner.run_until(f"/public group relays={relay_id} {channel}", rf"^group {channel} is created", wait=2)
+        self.owner.run_until(f"/_get relays #{self.channels}", r"relay id \d+: (accepted|active)", wait=2)
+        link = self.owner.run_until(f"/show link {channel}", r"^https://\S+$")[0]
+        self.subscriber.run_until(f"/c {link}", rf"^{channel}: connection started", wait=2)
+        self.subscriber.run_until(f"/tail {channel} 10", r"connected$", wait=2)
         return link
 
-    def deliver(self, text: str) -> str:
-        self.owner.run_until(f"{self.CHANNEL} {text}", rf"{self.CHANNEL} {re.escape(text)}$", wait=2)
+    def deliver(self, text: str, channel: str = "#e2e1") -> str:
+        self.owner.run_until(f"{channel} {text}", rf"{channel} {re.escape(text)}$", wait=2)
         return self.subscriber.run_until(
-            f"/tail {self.CHANNEL} 10", rf"^.*{self.CHANNEL}> {re.escape(text)}.*$", wait=2
+            f"/tail {channel} 10", rf"^.*{channel}> {re.escape(text)}.*$", wait=2
         )[0].strip()
 
 
@@ -367,18 +373,57 @@ def check_relay(dep: Deployment, cli: str, addresses: list[Address], timeout: in
     results = [
         relay.check(f"relay test {address}", relay.test_relay, RELAY_NAMES[0]),
         relay.check("create and join a channel", relay.create_channel),
-        relay.check("deliver a message", relay.deliver, "message before restart"),
+        relay.check("deliver a message", relay.deliver, "message 1"),
     ]
 
-    dep.dump_logs("default")  # changed .env recreates the containers, with their logs
-    dep.set_env({"RELAY_NAME": RELAY_NAMES[1]})
-    dep.up()
-    same = dep.wait_addresses() == addresses
-    results.append(Result("same address after renaming", same, address if same else "address changed"))
-    relay.set_deadline(time.monotonic() + timeout)
+    def apply_env(stage: str, settings: dict[str, str]) -> None:
+        dep.dump_logs(f"before-{stage}")  # changed .env recreates the containers, with their logs
+        dep.set_env(settings)
+        dep.up()
+        same = dep.wait_addresses() == addresses
+        results.append(Result(f"{stage}: same address", same, address if same else "address changed"))
+        relay.set_deadline(time.monotonic() + timeout)
+
+    def smp2_queues() -> int:
+        # Clients use only the first server, so all queues on the second one are created by the relay.
+        log = "/var/opt/simplex/smp-server-store.log"
+        out = dep.compose("exec", "-T", "smp-server-2", "cat", log, capture_output=True).stdout
+        return sum(line.startswith("CREATE ") for line in out.splitlines())
+
+    def check_new_queues() -> str:
+        before = smp2_queues()
+        relay.create_channel()
+        relay.deliver("message in a new channel", "#e2e2")
+        after = smp2_queues()
+        if after <= before:
+            raise RuntimeError(f"queues on {SMP2_HOST}: {before} before the new channel, {after} after it")
+        return f"{before} -> {after} queues on {SMP2_HOST}"
+
+    def check_same_servers() -> str:
+        out = dep.compose("exec", "-T", "relay", "simplex-chat", "-d", "/var/opt/simplex-relay/relay",
+                          "-t", "0", "-e", "/smp", capture_output=True).stdout
+        servers = [line.strip() for line in out.splitlines() if line.strip().startswith("smp://")]
+        enabled = [line for line in servers if not line.endswith("disabled)")]
+        if enabled != [smp2]:
+            raise RuntimeError(f"expected {[smp2]}, got {enabled}")
+        return smp2
+
+    smp2 = f"{dep.start_smp_server('smp-server-2', SMP2_HOST)}:{SMP2_PORT}"
+    stage = "new name and SMP server"
+    apply_env(stage, {"RELAY_NAME": RELAY_NAMES[1], "RELAY_SMP_SERVERS": smp2})
     results += [
-        relay.check("relay test after renaming", relay.test_relay, RELAY_NAMES[1]),
-        relay.check("deliver a message after renaming", relay.deliver, "message after restart"),
+        relay.check(f"{stage}: relay test", relay.test_relay, RELAY_NAMES[1]),
+        relay.check(f"{stage}: deliver a message in the old channel", relay.deliver, "message 2"),
+        relay.check(f"{stage}: new channel uses the new server", check_new_queues),
+    ]
+
+    stage = "no SMP servers"
+    apply_env(stage, {"RELAY_SMP_SERVERS": ""})
+    results += [
+        relay.check(f"{stage}: relay test", relay.test_relay, RELAY_NAMES[1]),
+        relay.check(f"{stage}: deliver a message in the old channel", relay.deliver, "message 3"),
+        # The last one: this CLI takes over the subscriptions of the running relay.
+        relay.check(f"{stage}: same servers", check_same_servers),
     ]
     return results
 

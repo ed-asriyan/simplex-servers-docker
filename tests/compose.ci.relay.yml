@@ -1,20 +1,21 @@
 # Test-only overrides for the chat relay, merged on top of relay/docker-compose.yml by tests/e2e.py.
 #
-# The SMP servers preset in SimpleX Chat are replaced with a local one, reachable under the
-# same name from the relay (network alias) and from the test host (/etc/hosts).
+# The SMP servers preset in SimpleX Chat are replaced with two local ones, reachable under the
+# same names and ports from the relay (network aliases) and from the test host (/etc/hosts).
 
 services:
-  smp-server:
+  smp-server: &smp-server
     image: simplexchat/smp-server:v7.2.0
     environment:
       ADDR: ${E2E_SMP_ADDR:?E2E_SMP_ADDR is required}
+      PORT: "5223"
     entrypoint:
       - /bin/sh
       - -c
       - |
         smp-server init --yes --fqdn "$$ADDR" --no-password --disable-web
-        # Port 443 is for the web page, which needs a certificate.
-        sed -i 's/^port = .*/port = 5223/' /etc/opt/simplex/smp-server.ini
+        # Without port 443: it is for the web page, which needs a certificate.
+        sed -i "s/^port = .*/port = $$PORT/" /etc/opt/simplex/smp-server.ini
         exec smp-server start
     networks:
       default:
@@ -22,3 +23,16 @@ services:
           - ${E2E_SMP_ADDR}
     ports:
       - "5223:5223"
+
+  # The server that the relay is switched to
+  smp-server-2:
+    <<: *smp-server
+    environment:
+      ADDR: smp2.test
+      PORT: "5224"
+    networks:
+      default:
+        aliases:
+          - smp2.test
+    ports:
+      - "5224:5224"

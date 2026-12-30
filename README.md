@@ -110,7 +110,7 @@ A chat relay delivers messages of [SimpleX channels](https://simplex.chat/docs/g
 5. Add the `relay` address to your SimpleX Chat client as a chat relay, and use it for new channels.
 
 **Applying Changes after startup**
-Modify the .env file and run `docker compose up -d`. `RELAY_NAME` can be changed at any time, the address stays the same. `RELAY_SMP_SERVERS` is applied only on the first start.
+Modify the .env file and run `docker compose up -d`. `RELAY_NAME` can be changed at any time, the address stays the same. `RELAY_SMP_SERVERS` is also applied on every start (if it is unset, the servers are not changed), but only to new message queues: the relay address and the existing channels stay on the servers where they were created, so keep those servers running.
 
 **Limitations**
 * Only clearnet is supported.
@@ -185,11 +185,13 @@ To migrate your server to a new host, you simply need to copy your deployment fo
 3. runs `/_server test 1 <address>` in the [SimpleX Chat CLI](https://github.com/simplex-chat/simplex-chat/blob/stable/docs/CLI.md) for every server address and published port, and opens every `info` page in headless Chromium;
 4. for SMP, sets `SMP_CFG__WEB__admin_password` and then also `SMP_CFG__WEB__admin_page_token` in `.env`, applies them with `docker compose up -d` and checks that `/admin` opens and accepts the password without a token when none is set, and with the right token only (404 otherwise) when it is set.
 
-The test of `relay` uses a local SMP server instead of the preset ones (`tests/compose.ci.relay.yml`). It runs `/_relay test 1 <address>`, creates a channel via the relay, joins it as a subscriber and checks that a message is delivered. Then it changes `RELAY_NAME`, applies it with `docker compose up -d` and checks that the name is new, the address is the same and the same channel still delivers messages.
+The test of `relay` uses a local SMP server instead of the preset ones (`tests/compose.ci.relay.yml`). It runs `/_relay test 1 <address>`, creates a channel via the relay, joins it as a subscriber and checks that a message is delivered. Then it changes `.env`, applies it with `docker compose up -d`, and checks that the address is the same and the same channel still delivers messages:
+* with a new `RELAY_NAME` and `RELAY_SMP_SERVERS` pointing to a second SMP server, the name is new and the queues for a new channel are created on the second server;
+* without `RELAY_SMP_SERVERS`, the servers do not change.
 
 Logs and screenshots are uploaded as workflow artifacts. To run locally (needs Docker, IPv6, the `simplex-chat` CLI, Python Playwright, and `yggdrasil` + root for the Yggdrasil variant):
 ```bash
-echo "127.0.0.1 smp.test xftp.test" | sudo tee -a /etc/hosts
+echo "127.0.0.1 smp.test smp2.test xftp.test" | sudo tee -a /etc/hosts
 python tests/e2e.py --server smp --variant clearnet
 python tests/e2e.py --server relay --variant clearnet
 ```

@@ -36,7 +36,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Resolve test domains to localhost
-        run: echo "127.0.0.1 smp.test xftp.test" | sudo tee -a /etc/hosts
+        run: echo "127.0.0.1 smp.test smp2.test xftp.test" | sudo tee -a /etc/hosts
 
       - name: Install SimpleX Chat CLI
         run: |

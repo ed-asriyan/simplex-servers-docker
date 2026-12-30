@@ -33,9 +33,20 @@ services:
       - |
         DB=/var/opt/simplex-relay/relay
 
-        # The relay refuses to start if its profile has another name, so rename the profile first.
+        # Command line options set the name and the servers only for a new profile, so update the existing one.
         if [ -f "$${DB}_chat.db" ]; then
+            # The relay refuses to start if its profile has another name.
             simplex-chat -d "$$DB" --yes-migrate -t 0 -e "/p '$$RELAY_NAME'"
+
+            if [ -n "$$RELAY_SMP_SERVERS" ]; then
+                # Disables the preset servers and replaces all others.
+                OUT=$$(simplex-chat -d "$$DB" -t 0 -e "/smp $$RELAY_SMP_SERVERS")
+                if ! echo "$$OUT" | grep -qx ok; then
+                    echo "$$OUT"
+                    echo "Failed to apply RELAY_SMP_SERVERS, see the error above" >&2
+                    exit 1
+                fi
+            fi
         fi
 
         set -- --relay --headless --yes-migrate --user-display-name "$$RELAY_NAME" -d "$$DB"
