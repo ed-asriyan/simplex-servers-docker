@@ -1,0 +1,88 @@
+name: simplex-chat-relay
+
+services:
+  # Chat relay: SimpleX Chat CLI in the relay mode. It only makes outgoing connections
+  # to SMP servers, so it needs neither a domain, nor a certificate, nor open ports.
+  relay:
+    # There is no official image, so it is built locally from the official release binary.
+    # To upgrade, change the version (here and in both URLs) and both checksums.
+    image: simplex-chat-relay:v7.1.10
+    build:
+      dockerfile_inline: |
+        FROM scratch AS cli-amd64
+        ADD --checksum=sha256:bbfb8b691ecc2ccbe08fa262a70490634635816f1183aaa19ad44a8450e7b9ee --chmod=755 \
+          https://github.com/simplex-chat/simplex-chat/releases/download/v7.1.10/simplex-chat-ubuntu-24_04-x86_64 /simplex-chat
+
+        FROM scratch AS cli-arm64
+        ADD --checksum=sha256:5f828d37285bc112321d51e8b310041fa457986323b446aa0cea04631426da44 --chmod=755 \
+          https://github.com/simplex-chat/simplex-chat/releases/download/v7.1.10/simplex-chat-ubuntu-24_04-aarch64 /simplex-chat
+
+        ARG TARGETARCH
+        FROM cli-$${TARGETARCH} AS cli
+
+        FROM ubuntu:24.04
+        RUN --mount=type=tmpfs,target=/var/lib/apt/lists \
+          apt-get update && apt-get install -y --no-install-recommends ca-certificates libgmp10 libssl3t64 zlib1g
+        COPY --from=cli /simplex-chat /usr/local/bin/simplex-chat
+    environment:
+      RELAY_NAME: ${RELAY_NAME:?set RELAY_NAME in .env}
+      RELAY_SMP_SERVERS: ${RELAY_SMP_SERVERS:-}
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        DB=/var/opt/simplex-relay/relay
+
+        # The relay refuses to start if its profile has another name, so rename the profile first.
+        if [ -f "$${DB}_chat.db" ]; then
+            simplex-chat -d "$$DB" --yes-migrate -t 0 -e "/p '$$RELAY_NAME'"
+        fi
+
+        set -- --relay --headless --yes-migrate --user-display-name "$$RELAY_NAME" -d "$$DB"
+        if [ -n "$$RELAY_SMP_SERVERS" ]; then
+            set -- "$$@" --server "$$RELAY_SMP_SERVERS"
+        fi
+
+        # Creates the profile and the address on the first start, prints the address on every start.
+        OUT=$$(simplex-chat "$$@" -t 0 -e /sa)
+        echo "$$OUT"
+        # After the profile is changed, the CLI prints the same relay link with the contact link type: /a# instead of /r#.
+        ADDRESS=$$(echo "$$OUT" | grep -m1 -oE '^(https://|simplex:)[^ ]+' | sed 's|/a#|/r#|')
+        if [ -z "$$ADDRESS" ]; then
+            echo "Failed to get the relay address, see the error above" >&2
+            exit 1
+        fi
+        echo "$$ADDRESS" > /var/opt/simplex-relay/address
+
+        echo "Starting chat relay..."
+        exec simplex-chat "$$@"
+    # The relay shuts down cleanly on SIGINT, not on SIGTERM
+    stop_signal: SIGINT
+    volumes:
+      - ./relay_state:/var/opt/simplex-relay
+    restart: unless-stopped
+
+  # Ready-to-use relay address:
+  #   SIMPLEX_ADDRESS <network> relay <address>
+  # Printed to the logs (docker compose logs addresses) and saved to ./addresses.txt
+  addresses:
+    image: alpine:latest
+    depends_on:
+      relay:
+        condition: service_started
+    env_file:
+      - .env
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        i=0
+        until [ -s /var/opt/simplex-relay/address ]; do
+          i=$$((i + 1))
+          if [ $$i -gt 300 ]; then echo "Address not found in /var/opt/simplex-relay" >&2; exit 1; fi
+          sleep 1
+        done
+        echo "SIMPLEX_ADDRESS clearnet relay $$(cat /var/opt/simplex-relay/address)" | tee /deploy/addresses.txt
+    volumes:
+      - ./relay_state:/var/opt/simplex-relay:ro
+      - ./:/deploy

@@ -13,13 +13,22 @@ For SMP it then changes .env, applies it with `docker compose up -d` and checks
 access to the /admin page of every `info` address: with a password only, and
 with a password and a page token (see ADMIN_STAGES).
 
+For the chat relay (clearnet only) a local SMP server replaces both Pebble and
+the preset SMP servers (tests/compose.ci.relay.yml), and the checks are:
+
+  * `/_relay test 1 <address>` in the SimpleX Chat CLI;
+  * a channel created via the relay delivers a message to a subscriber;
+  * after RELAY_NAME is changed in .env, the relay has the new name, the same
+    address, and still delivers messages in the same channel.
+
 Requirements on the host: docker compose, simplex-chat CLI, Python Playwright
-with Chromium, `<SERVER>_ADDR` resolving to 127.0.0.1 (see --addr), and for the
-Yggdrasil variant: yggdrasil binary, root (or passwordless sudo) and IPv6.
+with Chromium (except for the relay), the server domain resolving to 127.0.0.1
+(see --addr), and for the Yggdrasil variant: yggdrasil binary, root (or passwordless sudo) and IPv6.
 
 Usage:
   tests/e2e.py --server smp --variant clearnet
   tests/e2e.py --server xftp --variant yggdrasil --artifacts out/
+  tests/e2e.py --server relay --variant clearnet
 """
 
 from __future__ import annotations
@@ -31,6 +40,7 @@ import os
 import re
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -61,6 +71,7 @@ ADMIN_STAGES = [
         [("", False), ("?token=wrong-admin-page-token", False), (f"?token={ADMIN_TOKEN}", True)],
     ),
 ]
+RELAY_NAMES = ["E2E Relay", "Renamed E2E Relay"]
 SERVER_URI_RE = re.compile(r"^(?P<proto>smp|xftp)://(?P<fp>[^@]+)@(?P<host>\[[^\]]+\]|[^:]+)(?::(?P<port>\d+))?$")
 
 
@@ -107,7 +118,8 @@ class Deployment:
     # --- setup -----------------------------------------------------------
 
     def compose(self, *args: str, **kw) -> subprocess.CompletedProcess:
-        files = ["-f", str(self.workdir / self.compose_file), "-f", str(TESTS / "compose.ci.yml")]
+        override = "compose.ci.relay.yml" if self.server == "relay" else "compose.ci.yml"
+        files = ["-f", str(self.workdir / self.compose_file), "-f", str(TESTS / override)]
         if self.variant == "yggdrasil":
             files += ["-f", str(TESTS / "compose.ci.yggdrasil.yml")]
         return run(["docker", "compose", "-p", self.project, *files, *args], env=self.env, **kw)
@@ -116,6 +128,13 @@ class Deployment:
         src = REPO / self.server
         self.workdir.mkdir(parents=True, exist_ok=True)
         shutil.copy(src / self.compose_file, self.workdir / self.compose_file)
+
+        if self.server == "relay":
+            shutil.copy(src / ".env", self.workdir / ".env")
+            self.env["E2E_SMP_ADDR"] = self.addr
+            self.set_env({"RELAY_NAME": RELAY_NAMES[0]})
+            self.set_env({"RELAY_SMP_SERVERS": self.start_smp_server()})
+            return
 
         overrides = {
             f"{self.server.upper()}_ADDR": self.addr,
@@ -137,11 +156,28 @@ class Deployment:
             run(["docker", "rm", cid], stdout=subprocess.DEVNULL)
         self.env["PEBBLE_ROOT_CA"] = str(ca)
 
+    def start_smp_server(self, timeout: int = 60) -> str:
+        """Start the local SMP server of the relay test and return its address."""
+        self.compose("up", "-d", "--quiet-pull", "smp-server")
+        deadline = time.monotonic() + timeout
+        while True:
+            p = self.compose("exec", "-T", "smp-server", "cat", "/etc/opt/simplex/fingerprint",
+                             check=False, capture_output=True)
+            if p.returncode == 0 and p.stdout.strip():
+                return f"smp://{p.stdout.strip()}@{self.addr}"
+            if time.monotonic() > deadline:
+                raise RuntimeError(f"SMP server did not start: {p.stderr.strip()}")
+            time.sleep(1)
+
     def set_env(self, overrides: dict[str, str]) -> None:
         path = self.workdir / ".env"
         lines = [line for line in path.read_text().splitlines() if line.split("=", 1)[0].strip() not in overrides]
         lines += [f"{k}={v}" for k, v in overrides.items()]
         path.write_text("\n".join(lines) + "\n")
+
+    def read_env(self) -> dict[str, str]:
+        return dict(line.split("=", 1) for line in (self.workdir / ".env").read_text().splitlines()
+                    if "=" in line and not line.lstrip().startswith("#"))
 
     def start_ygg_client(self) -> None:
         conf = ygg_genconf()
@@ -188,7 +224,7 @@ class Deployment:
             log(f"  {a.network:9} {a.kind:4} {a.value}")
 
         networks = ["clearnet"] + (["yggdrasil"] if self.variant == "yggdrasil" else [])
-        expected = {(n, k) for n in networks for k in (self.server, "info")}
+        expected = {(n, k) for n in networks for k in ((self.server,) if self.server == "relay" else (self.server, "info"))}
         got = {(a.network, a.kind) for a in addresses}
         if got != expected or len(addresses) != len(expected):
             raise RuntimeError(f"expected addresses {sorted(expected)}, got {sorted(got)}")
@@ -249,6 +285,102 @@ def check_server(cli: str, uri: str, dbdir: Path, deadline: float) -> Result:
         if time.monotonic() > deadline:
             return Result(name, False, last)
         time.sleep(5)
+
+
+class ChatClient:
+    """A SimpleX Chat CLI profile that uses only the given SMP server."""
+
+    def __init__(self, cli: str, name: str, smp: str, dbdir: Path, deadline: float):
+        self.cli, self.name, self.smp, self.deadline = cli, name, smp, deadline
+        self.db = dbdir / name
+        dbdir.mkdir(parents=True, exist_ok=True)
+
+    def run(self, command: str, wait: int = 0) -> str:
+        """Run a command and stay online for `wait` seconds after it."""
+        p = run(
+            [self.cli, "-d", str(self.db), "--user-display-name", self.name, "-s", self.smp,
+             "-e", command, "-t", str(wait), "--execute-log", "all"],
+            check=False, capture_output=True, timeout=180,
+        )
+        return (p.stdout + p.stderr).strip()
+
+    def run_until(self, command: str, pattern: str, wait: int = 0) -> re.Match:
+        """Repeat a command until its output matches the pattern, or fail at the deadline."""
+        while True:
+            out = self.run(command, wait)
+            m = re.search(pattern, out, re.M)
+            if m:
+                return m
+            if time.monotonic() > self.deadline:
+                raise RuntimeError(f"{self.name}: {command!r}: no {pattern!r} in output: {out[-500:]}")
+            time.sleep(1)
+
+
+class RelayCheck:
+    """An owner with a channel that uses the relay, and a subscriber of this channel."""
+
+    CHANNEL = "#e2e"
+
+    def __init__(self, cli: str, address: str, smp: str, dbdir: Path, deadline: float):
+        self.address = address
+        self.owner = ChatClient(cli, "owner", smp, dbdir, deadline)
+        self.subscriber = ChatClient(cli, "subscriber", smp, dbdir, deadline)
+
+    def set_deadline(self, deadline: float) -> None:
+        self.owner.deadline = self.subscriber.deadline = deadline
+
+    def check(self, name: str, func, *args) -> Result:
+        try:
+            return Result(name, True, func(*args))
+        except Exception as e:  # noqa: BLE001 - report any client error
+            return Result(name, False, f"{type(e).__name__}: {e}")
+
+    def test_relay(self, relay_name: str) -> str:
+        return self.owner.run_until(
+            f"/_relay test 1 {self.address}", rf"^relay test passed, profile: '{re.escape(relay_name)}'$"
+        )[0]
+
+    def create_channel(self) -> str:
+        self.owner.run_until(f"/relays name=e2e {self.address}", r"^ok$")
+        # The CLI does not print relay IDs.
+        with sqlite3.connect(f"{self.owner.db}_chat.db") as db:
+            relay_id = db.execute("SELECT chat_relay_id FROM chat_relays WHERE address LIKE ?",
+                                  (f"%{self.address.split('#')[1].split('?')[0]}%",)).fetchone()[0]
+        self.owner.run_until(f"/public group relays={relay_id} {self.CHANNEL}", r"^group #e2e is created", wait=2)
+        self.owner.run_until("/_get relays #1", r"relay id \d+: (accepted|active)", wait=2)
+        link = self.owner.run_until(f"/show link {self.CHANNEL}", r"^https://\S+$")[0]
+        self.subscriber.run_until(f"/c {link}", r"^#e2e: connection started", wait=2)
+        self.subscriber.run_until(f"/tail {self.CHANNEL} 10", r"connected$", wait=2)
+        return link
+
+    def deliver(self, text: str) -> str:
+        self.owner.run_until(f"{self.CHANNEL} {text}", rf"{self.CHANNEL} {re.escape(text)}$", wait=2)
+        return self.subscriber.run_until(
+            f"/tail {self.CHANNEL} 10", rf"^.*{self.CHANNEL}> {re.escape(text)}.*$", wait=2
+        )[0].strip()
+
+
+def check_relay(dep: Deployment, cli: str, addresses: list[Address], timeout: int) -> list[Result]:
+    address = addresses[0].value
+    smp = dep.read_env()["RELAY_SMP_SERVERS"]
+    relay = RelayCheck(cli, address, smp, dep.workdir / "cli", time.monotonic() + timeout)
+    results = [
+        relay.check(f"relay test {address}", relay.test_relay, RELAY_NAMES[0]),
+        relay.check("create and join a channel", relay.create_channel),
+        relay.check("deliver a message", relay.deliver, "message before restart"),
+    ]
+
+    dep.dump_logs("default")  # changed .env recreates the containers, with their logs
+    dep.set_env({"RELAY_NAME": RELAY_NAMES[1]})
+    dep.up()
+    same = dep.wait_addresses() == addresses
+    results.append(Result("same address after renaming", same, address if same else "address changed"))
+    relay.set_deadline(time.monotonic() + timeout)
+    results += [
+        relay.check("relay test after renaming", relay.test_relay, RELAY_NAMES[1]),
+        relay.check("deliver a message after renaming", relay.deliver, "message after restart"),
+    ]
+    return results
 
 
 def check_info_page(url: str, marker: str, shots: Path, deadline: float) -> Result:
@@ -322,9 +454,10 @@ def check_admin_page(url: str, stage: str, opens: bool, shots: Path, deadline: f
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--server", choices=["smp", "xftp"], required=True)
+    ap.add_argument("--server", choices=["smp", "xftp", "relay"], required=True)
     ap.add_argument("--variant", choices=sorted(COMPOSE_FILES), required=True)
-    ap.add_argument("--addr", help="server domain, must resolve to 127.0.0.1 (default: <server>.test)")
+    ap.add_argument("--addr", help="server domain, must resolve to 127.0.0.1 "
+                    "(default: <server>.test; for the relay, the domain of its local SMP server: smp.test)")
     ap.add_argument("--cli", default=os.environ.get("SIMPLEX_CHAT_CLI", "simplex-chat"), help="simplex-chat CLI binary")
     ap.add_argument("--workdir", type=Path, help="deployment directory (default: temporary)")
     ap.add_argument("--artifacts", type=Path, help="logs and screenshots (default: <workdir>/artifacts)")
@@ -332,7 +465,10 @@ def main() -> int:
     ap.add_argument("--keep", action="store_true", help="do not tear the deployment down")
     args = ap.parse_args()
 
-    addr = args.addr or f"{args.server}.test"
+    if not (REPO / args.server / COMPOSE_FILES[args.variant]).exists():
+        ap.error(f"{args.server} has no {args.variant} variant")
+
+    addr = args.addr or ("smp.test" if args.server == "relay" else f"{args.server}.test")
     workdir = args.workdir or Path(tempfile.mkdtemp(prefix=f"e2e-{args.server}-{args.variant}-"))
     artifacts = args.artifacts or workdir / "artifacts"
     artifacts.mkdir(parents=True, exist_ok=True)
@@ -357,21 +493,23 @@ def main() -> int:
         dep.up()
         addresses = dep.wait_addresses()
 
-        env = dict(line.split("=", 1) for line in (workdir / ".env").read_text().splitlines()
-                   if "=" in line and not line.lstrip().startswith("#"))
-        ports = [env["SMP_PORT_TRANSPORT"], env["SMP_PORT_HTTPS"]] if args.server == "smp" else [env["XFTP_PORT_HTTPS"]]
-        marker = env[f"{args.server.upper()}_CFG__INFORMATION__source_code"]
+        if args.server == "relay":
+            results = check_relay(dep, args.cli, addresses, args.timeout)
+        else:
+            env = dep.read_env()
+            ports = [env["SMP_PORT_TRANSPORT"], env["SMP_PORT_HTTPS"]] if args.server == "smp" else [env["XFTP_PORT_HTTPS"]]
+            marker = env[f"{args.server.upper()}_CFG__INFORMATION__source_code"]
 
-        deadline = time.monotonic() + args.timeout
-        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-            futures = []
-            for a in addresses:
-                if a.kind == args.server:
-                    for uri in server_variants(a.value, ports):
-                        futures.append(pool.submit(check_server, args.cli, uri, workdir / "cli", deadline))
-                elif a.kind == "info":
-                    futures.append(pool.submit(check_info_page, a.value, marker, artifacts, deadline))
-            results = [f.result() for f in futures]
+            deadline = time.monotonic() + args.timeout
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+                futures = []
+                for a in addresses:
+                    if a.kind == args.server:
+                        for uri in server_variants(a.value, ports):
+                            futures.append(pool.submit(check_server, args.cli, uri, workdir / "cli", deadline))
+                    elif a.kind == "info":
+                        futures.append(pool.submit(check_info_page, a.value, marker, artifacts, deadline))
+                results = [f.result() for f in futures]
 
         if args.server == "smp":
             stage = "default"

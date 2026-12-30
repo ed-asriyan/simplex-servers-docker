@@ -1,10 +1,10 @@
 # SimpleX Servers - Env-Driven Docker Setup
-Clean, env-vars configurable Docker deployment for the [SimpleX SMP and XFTP Servers](https://github.com/simplex-chat/simplexmq).
+Clean, env-vars configurable Docker deployment for the [SimpleX SMP and XFTP Servers](https://github.com/simplex-chat/simplexmq) and the [SimpleX Chat Relay](https://simplex.chat/docs/chat-relay.html).
 
 Forget about manual `.ini` edits and mounting config folders. This setup dynamically generates the entire server configuration from a single `.env` file and automatically provisions Let's Encrypt TLS certificates using Caddy.
 
 ## Prerequisites
-Before deploying, ensure your server meets the following requirements:
+Before deploying, ensure your server meets the following requirements (the chat relay needs only Docker and outgoing Internet access):
 
 **Mandatory:**
 * **Docker and Docker Compose** installed.
@@ -18,9 +18,11 @@ Before deploying, ensure your server meets the following requirements:
 ## Repository Structure
 *   `/smp` — Deployment configuration for the SimpleX SMP Server.
 *   `/xftp` — Deployment configuration for the SimpleX XFTP Server.
+*   `/relay` — Deployment configuration for the SimpleX Chat Relay (delivers messages of SimpleX channels).
 
 > **⚠️ Important Note on Co-hosting:** 
 > If you intend to run *both* the SMP and XFTP servers on the exact same host machine/IP, running both `docker-compose.yml` files simultaneously will cause port conflicts (both Caddy instances will attempt to bind to port `80` for ACME challenges). You will need to either utilize a single external reverse proxy (like Nginx/Traefik) or merge their configurations to share a single Caddy instance.
+> The chat relay opens no ports and can run next to either of them.
 
 ---
 
@@ -84,13 +86,46 @@ docker compose up -d
 
 ---
 
+## 🚀 Quick Start: Chat Relay
+A chat relay delivers messages of [SimpleX channels](https://simplex.chat/docs/guide/channels.html). It only makes outgoing connections to SMP servers, so it needs no domain, TLS certificate or open ports.
+
+1. Download the deployment files:
+   ```bash
+   mkdir relay && cd relay
+   curl -O https://raw.githubusercontent.com/ed-asriyan/simplex-servers-docker/master/relay/docker-compose.yml
+   curl -sSL https://raw.githubusercontent.com/ed-asriyan/simplex-servers-docker/master/relay/.env > .env
+   ```
+2. Configure the environment variables: set `RELAY_NAME`, and optionally `RELAY_SMP_SERVERS` to host the relay address on your own SMP server
+   ```bash
+   vim .env
+   ```
+3. Start the relay (the first start builds a small image with the official `simplex-chat` binary, x86_64 or arm64):
+   ```bash
+   docker compose up -d
+   ```
+4. Print the relay address (see [Server Addresses](#-server-addresses)):
+   ```bash
+   cat addresses.txt
+   ```
+5. Add the `relay` address to your SimpleX Chat client as a chat relay, and use it for new channels.
+
+**Applying Changes after startup**
+Modify the .env file and run `docker compose up -d`. `RELAY_NAME` can be changed at any time, the address stays the same. `RELAY_SMP_SERVERS` is applied only on the first start.
+
+**Limitations**
+* Only clearnet is supported.
+* [Channel web previews](https://simplex.chat/docs/chat-relay.html#channel-web-previews) are not configured.
+* Data is stored in SQLite. The release binary has no PostgreSQL support.
+
+---
+
 ## 📇 Server Addresses
 On every start the `addresses` service prints ready-to-use addresses, one per line, and saves them to `./addresses.txt`:
 ```
 SIMPLEX_ADDRESS <network> <type> <address>
 ```
 * `<network>` — `clearnet` or `yggdrasil` (the latter only with `docker-compose.clearnet-yggdrasil.yml`).
-* `<type>` — `smp` / `xftp` for the server address to add to SimpleX Chat, `info` for the server information web page.
+* `<type>` — `smp` / `xftp` / `relay` for the address to add to SimpleX Chat, `info` for the server information web page (SMP and XFTP only).
 
 Example:
 ```
@@ -124,10 +159,10 @@ The Caddy configuration is generated from `.env` on every `docker compose up`, s
 > **Upgrading:** earlier versions generated `caddy_conf/Caddyfile` once and kept it. That directory is no longer used and can be deleted; manual edits to it are not carried over.
 
 ## 💾 State Persistence
-Databases, logs, server keys, and uploaded files (for XFTP) are safely persisted in local directories (`./smp_state`, `./xftp_state`, etc.) relative to the `docker-compose.yml` files.
+Databases, logs, server keys, and uploaded files (for XFTP) are safely persisted in local directories (`./smp_state`, `./xftp_state`, `./relay_state`, etc.) relative to the `docker-compose.yml` files.
 
 ## 🚚 Migrating Data to Another Server
-To migrate your server to a new host, you simply need to copy your deployment folder containing the `.env` file and the state directories (`smp_state`/`xftp_state` and Caddy data) to the new server.
+To migrate your server to a new host, you simply need to copy your deployment folder containing the `.env` file and the state directories (`smp_state`/`xftp_state`/`relay_state` and Caddy data) to the new server.
 
 1. Stop the server on the old host:
    ```bash
@@ -144,14 +179,17 @@ To migrate your server to a new host, you simply need to copy your deployment fo
    ```
 
 ## 🧪 Tests
-`.github/workflows/e2e.yml` runs `tests/e2e.py` on pull requests and pushes to `master` for each compose file (`smp`/`xftp` × `clearnet`/`yggdrasil`). The test:
+`.github/workflows/e2e.yml` runs `tests/e2e.py` on pull requests and pushes to `master` for each compose file (`smp`/`xftp` × `clearnet`/`yggdrasil`, and `relay` × `clearnet`). The test of `smp`/`xftp`:
 1. brings the deployment up with [Pebble](https://github.com/letsencrypt/pebble) as the ACME CA (`tests/compose.ci.yml`) and, for the Yggdrasil variant, a local Yggdrasil node peered with the server's node;
 2. reads the `SIMPLEX_ADDRESS` lines;
 3. runs `/_server test 1 <address>` in the [SimpleX Chat CLI](https://github.com/simplex-chat/simplex-chat/blob/stable/docs/CLI.md) for every server address and published port, and opens every `info` page in headless Chromium;
 4. for SMP, sets `SMP_CFG__WEB__admin_password` and then also `SMP_CFG__WEB__admin_page_token` in `.env`, applies them with `docker compose up -d` and checks that `/admin` opens and accepts the password without a token when none is set, and with the right token only (404 otherwise) when it is set.
 
+The test of `relay` uses a local SMP server instead of the preset ones (`tests/compose.ci.relay.yml`). It runs `/_relay test 1 <address>`, creates a channel via the relay, joins it as a subscriber and checks that a message is delivered. Then it changes `RELAY_NAME`, applies it with `docker compose up -d` and checks that the name is new, the address is the same and the same channel still delivers messages.
+
 Logs and screenshots are uploaded as workflow artifacts. To run locally (needs Docker, IPv6, the `simplex-chat` CLI, Python Playwright, and `yggdrasil` + root for the Yggdrasil variant):
 ```bash
 echo "127.0.0.1 smp.test xftp.test" | sudo tee -a /etc/hosts
 python tests/e2e.py --server smp --variant clearnet
+python tests/e2e.py --server relay --variant clearnet
 ```

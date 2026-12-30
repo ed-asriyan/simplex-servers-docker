@@ -2,7 +2,8 @@ name: e2e
 
 # Brings up every compose file and checks that the servers work:
 # `/_server test` from the SimpleX Chat CLI for every address and port,
-# and the information page in headless Chromium (see tests/e2e.py).
+# and the information page in headless Chromium; for the chat relay, creates a
+# channel and delivers messages via the relay (see tests/e2e.py).
 
 on:
   push:
@@ -26,8 +27,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        server: [smp, xftp]
+        server: [smp, xftp, relay]
         variant: [clearnet, yggdrasil]
+        exclude:
+          - server: relay
+            variant: yggdrasil
     steps:
       - uses: actions/checkout@v7
 
@@ -58,6 +62,7 @@ jobs:
           cache-dependency-path: tests/requirements.txt
 
       - name: Install Playwright
+        if: matrix.server != 'relay'
         run: |
           pip install -r tests/requirements.txt
           python -m playwright install --with-deps chromium
